@@ -174,7 +174,7 @@ Docker Compose includes a PostgreSQL service and runs migrations automatically o
 | `JWT_SECRET` | `change-me-in-production` | Secret for signing JWT tokens (use 32+ chars) |
 | `AUTH_BACKEND` | `app_secret` | Auth mode: `app_secret` (premium plugins can add others) |
 | `APP_SECRET` | *(none)* | Password gate (app_secret mode). Supports plaintext or bcrypt hash |
-| `CORS_ORIGINS` | `*` | Allowed CORS origins (comma-separated) |
+| `CORS_ORIGINS` | *(none, same-origin only)* | Other origins allowed to call the API from a browser (comma-separated). Needed only if the frontend is served from a different origin. `*` allows any site, without cookies |
 | `JWT_EXPIRY_MINUTES` | `15` | Access token lifetime |
 | `REFRESH_TOKEN_DAYS` | `30` | Refresh token lifetime |
 | `PREMIUM_PLUGIN` | *(none)* | Module path for premium auth backend |

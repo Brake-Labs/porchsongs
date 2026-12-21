@@ -191,10 +191,13 @@ def create_app(plugin: AppPlugin | None = None) -> FastAPI:
     plugin = plugin or AppPlugin()
     app = FastAPI(title="porchsongs", version=__version__)
 
+    cors_origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
     app.add_middleware(
         CORSMiddleware,  # type: ignore[arg-type]
-        allow_origins=settings.cors_origins.split(","),
-        allow_credentials=True,
+        allow_origins=cors_origins,
+        # Starlette answers "*" by echoing the caller's origin, so pairing it with
+        # credentials would let any site make requests with the user's cookies.
+        allow_credentials=bool(cors_origins) and "*" not in cors_origins,
         allow_methods=["*"],
         allow_headers=["*"],
     )

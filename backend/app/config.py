@@ -3,7 +3,9 @@ from pydantic_settings import BaseSettings
 
 class Settings(BaseSettings):
     database_url: str = "postgresql://porchsongs:porchsongs@localhost:5432/porchsongs"
-    cors_origins: str = "*"
+    # Comma-separated origins, besides the app's own, that may call the API from a
+    # browser. Empty means same-origin only. "*" allows any site, without cookies.
+    cors_origins: str = ""
     jwt_secret: str = "change-me-in-production"
     jwt_expiry_minutes: int = 15
     refresh_token_days: int = 30
