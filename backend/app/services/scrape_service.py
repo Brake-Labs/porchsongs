@@ -23,11 +23,14 @@ import json
 import logging
 import re
 import socket
+from collections.abc import Callable
 from dataclasses import dataclass
-from urllib.parse import urlparse
+from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 import requests
 from bs4 import BeautifulSoup
+from requests.adapters import HTTPAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +51,8 @@ _REQUEST_HEADERS = {
     "Sec-Fetch-User": "?1",
 }
 _REQUEST_TIMEOUT = 15  # seconds
+_MAX_REDIRECTS = 5
+_REDIRECT_STATUS = frozenset({301, 302, 303, 307, 308})
 _MAX_BYTES = 5 * 1024 * 1024  # cap downloaded HTML at 5 MB
 _MAX_TEXT_CHARS = 100_000  # keep within ParseRequest.content limit
 
@@ -85,39 +90,108 @@ class ScrapeResult:
     artist: str | None = None
 
 
-def _validate_url(url: str) -> None:
-    """Reject non-http(s) URLs and addresses that resolve to internal hosts.
+def _is_public_address(address: str) -> bool:
+    ip = ipaddress.ip_address(address)
+    return ip.is_global and not (
+        ip.is_multicast
+        or ip.is_reserved
+        # Deprecated IPv6 site-local range, which is_global still counts as public.
+        or getattr(ip, "is_site_local", False)
+    )
 
-    This is a basic SSRF guard: the URL is user-supplied and fetched
-    server-side, so we must not let it reach loopback, link-local, or private
-    network ranges (e.g. cloud metadata endpoints).
+
+def _validate_url(url: str) -> list[str]:
+    """Check a user-supplied URL and return the addresses it may be fetched from.
+
+    This is the SSRF guard: the URL is fetched server-side, so it must not reach
+    loopback, link-local, or private network ranges (e.g. cloud metadata
+    endpoints). It covers one URL and one DNS lookup, so callers must run it on
+    every redirect hop and connect only to the addresses it returns.
     """
-    parsed = urlparse(url)
+    # URL parsers disagree on where the host ends in links like these, so the
+    # host checked here might not be the host fetched.
+    if "\\" in url or any(ord(c) < 0x20 or ord(c) == 0x7F for c in url):
+        raise ScrapeError("That doesn't look like a valid link.", status_code=400)
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        raise ScrapeError("That doesn't look like a valid link.", status_code=400) from None
     if parsed.scheme not in ("http", "https"):
         raise ScrapeError("Only http and https links are supported.", status_code=400)
     host = parsed.hostname
     if not host:
         raise ScrapeError("That doesn't look like a valid link.", status_code=400)
+    if "@" in parsed.netloc:
+        raise ScrapeError(
+            "Links containing a username or password aren't supported.", status_code=400
+        )
 
     try:
-        addrinfos = socket.getaddrinfo(host, parsed.port or 80, proto=socket.IPPROTO_TCP)
-    except socket.gaierror:
+        addrinfos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    except (socket.gaierror, UnicodeError):
         raise ScrapeError("Could not resolve that link's address.", status_code=400) from None
 
-    for info in addrinfos:
-        ip = ipaddress.ip_address(info[4][0])
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_reserved
-            or ip.is_multicast
-            or ip.is_unspecified
-        ):
-            raise ScrapeError(
-                "That link points to a private or internal address, which isn't allowed.",
-                status_code=400,
-            )
+    addresses = [str(info[4][0]) for info in addrinfos]
+    if not all(_is_public_address(address) for address in addresses):
+        raise ScrapeError(
+            "That link points to a private or internal address, which isn't allowed.",
+            status_code=400,
+        )
+    return addresses
+
+
+@dataclass
+class _Hop:
+    """One response. ``location`` is set only when it is a redirect."""
+
+    status: int
+    body: str = ""
+    location: str | None = None
+
+
+def _follow_redirects(url: str, fetch_hop: Callable[[str, list[str]], _Hop]) -> tuple[int, str]:
+    """Fetch *url*, running the SSRF guard on it and on every redirect target.
+
+    ``fetch_hop`` must not follow redirects or resolve names itself: it gets the
+    addresses that passed the check and may connect only to those. A second
+    lookup could return a different answer (DNS rebinding).
+    """
+    for _ in range(_MAX_REDIRECTS + 1):
+        hop = fetch_hop(url, _validate_url(url))
+        if hop.location is None:
+            return hop.status, hop.body
+        try:
+            url = urljoin(url, hop.location)
+        except ValueError:
+            raise ScrapeError("That link redirects to an invalid address.") from None
+    raise ScrapeError("That link redirected too many times.")
+
+
+class _PinnedAdapter(HTTPAdapter):
+    """Connect to a fixed address while keeping the URL's name for Host and TLS."""
+
+    def __init__(self, address: str) -> None:
+        self._address = address
+        super().__init__()
+
+    def build_connection_pool_key_attributes(
+        self,
+        request: requests.PreparedRequest,
+        verify: bool | str | None,
+        cert: str | tuple[str, str] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        host_params, pool_kwargs = super().build_connection_pool_key_attributes(
+            request, verify, cert
+        )
+        if host_params["scheme"] == "https":
+            pool_kwargs["server_hostname"] = host_params["host"]
+            pool_kwargs["assert_hostname"] = host_params["host"]
+        host_params["host"] = self._address
+        return host_params, pool_kwargs
+
+    def add_headers(self, request: requests.PreparedRequest, **kwargs: object) -> None:
+        request.headers["Host"] = urlsplit(str(request.url)).netloc  # type: ignore[index]
 
 
 def _read_capped(resp: object) -> bytes:
@@ -141,17 +215,46 @@ def _looks_blocked(status_code: int, body: str) -> bool:
 
 def _fetch_with_requests(url: str) -> tuple[int, str]:
     """Plain fetch via requests. Raises ScrapeError on transport failures."""
-    try:
-        resp = requests.get(url, headers=_REQUEST_HEADERS, timeout=_REQUEST_TIMEOUT, stream=True)
-    except requests.Timeout:
-        raise ScrapeError("That link took too long to respond. Try again.") from None
-    except requests.RequestException:
-        raise ScrapeError("Couldn't reach that link. Check the URL and try again.") from None
-    try:
-        body = _read_capped(resp).decode(resp.encoding or "utf-8", errors="replace")
-    finally:
-        resp.close()
-    return resp.status_code, body
+    with requests.Session() as session:
+
+        def _get(hop_url: str, address: str) -> requests.Response:
+            adapter = _PinnedAdapter(address)
+            session.mount("http://", adapter)
+            session.mount("https://", adapter)
+            return session.get(
+                hop_url,
+                headers=_REQUEST_HEADERS,
+                timeout=_REQUEST_TIMEOUT,
+                stream=True,
+                allow_redirects=False,
+            )
+
+        def _hop(hop_url: str, addresses: list[str]) -> _Hop:
+            # Try each checked address in turn, as a normal connect would.
+            for address in addresses[:-1]:
+                try:
+                    resp = _get(hop_url, address)
+                    break
+                except requests.ConnectionError:
+                    continue
+            else:
+                resp = _get(hop_url, addresses[-1])
+            status: int = resp.status_code  # type: ignore[assignment]
+            try:
+                if resp.is_redirect:
+                    location = session.get_redirect_target(resp)
+                    return _Hop(status, location=location)
+                body = _read_capped(resp).decode(resp.encoding or "utf-8", errors="replace")
+            finally:
+                resp.close()
+            return _Hop(status, body)
+
+        try:
+            return _follow_redirects(url, _hop)
+        except requests.Timeout:
+            raise ScrapeError("That link took too long to respond. Try again.") from None
+        except requests.RequestException:
+            raise ScrapeError("Couldn't reach that link. Check the URL and try again.") from None
 
 
 def _fetch_with_impersonation(url: str) -> tuple[int, str] | None:
@@ -160,31 +263,52 @@ def _fetch_with_impersonation(url: str) -> tuple[int, str] | None:
     This gets past the passive CDN bot checks that reject the plain
     python-requests fingerprint. Returns ``None`` if curl_cffi is unavailable or
     the request itself fails, so callers fall back to the original (blocked)
-    response.
+    response. Raises ScrapeError if a redirect fails the SSRF guard.
     """
     try:
+        from curl_cffi import CurlOpt
         from curl_cffi import requests as cffi_requests
     except ImportError:
         logger.warning("curl_cffi not installed; cannot retry with browser impersonation")
         return None
 
+    cookies: Any = None
+
+    def _hop(hop_url: str, addresses: list[str]) -> _Hop:
+        nonlocal cookies
+        parsed = urlsplit(hop_url)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        # The wildcard makes curl use the checked addresses for any name on this port.
+        pin = ",".join(f"[{a}]" if ":" in a else a for a in addresses)
+        # A fresh session per hop, so an earlier hop's pin cannot linger in curl's DNS cache.
+        with cffi_requests.Session(
+            cookies=cookies, curl_options={CurlOpt.RESOLVE: [f"*:{port}:{pin}"]}
+        ) as session:
+            resp = session.get(
+                hop_url,
+                headers={"Accept-Language": "en-US,en;q=0.9"},
+                timeout=_REQUEST_TIMEOUT,
+                impersonate=_IMPERSONATE_BROWSER,
+                stream=True,
+                allow_redirects=False,
+            )
+            cookies = session.cookies
+            try:
+                location = resp.headers.get("location")
+                if resp.status_code in _REDIRECT_STATUS and location:
+                    return _Hop(resp.status_code, location=location)
+                body = _read_capped(resp).decode(resp.encoding or "utf-8", errors="replace")
+            finally:
+                resp.close()
+            return _Hop(resp.status_code, body)
+
     try:
-        resp = cffi_requests.get(
-            url,
-            headers={"Accept-Language": "en-US,en;q=0.9"},
-            timeout=_REQUEST_TIMEOUT,
-            impersonate=_IMPERSONATE_BROWSER,
-            stream=True,
-        )
+        return _follow_redirects(url, _hop)
+    except ScrapeError:
+        raise
     except Exception:
         logger.exception("Browser-impersonation fetch failed for %s", url)
         return None
-
-    try:
-        body = _read_capped(resp).decode(resp.encoding or "utf-8", errors="replace")
-    finally:
-        resp.close()
-    return resp.status_code, body
 
 
 def _fetch(url: str) -> str:
@@ -302,7 +426,6 @@ def scrape_url(url: str) -> ScrapeResult:
     usable text. This function is blocking (uses ``requests``); call it via
     ``asyncio.to_thread`` from async code.
     """
-    _validate_url(url)
     html_text = _fetch(url)
 
     result = _extract_embedded_tab_store(html_text)
